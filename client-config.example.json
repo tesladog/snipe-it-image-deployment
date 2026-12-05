@@ -1,0 +1,21 @@
+{
+  "ServerHost": "CHANGE-ME-server-name-or-ip",
+  "ShareName": "CHANGE-ME-share",
+  "BaseFolder": "CHANGE-ME-project-folder",
+  "ShareRoot": "",
+  "ShareUser": "",
+  "SharePassword": "",
+  "AllowUsbConfig": true,
+  "UsbConfigFileName": "snipeit-client-config.json",
+  "PersistUsbConfig": false,
+  "ShareWaitSeconds": 600,
+  "ResponseTimeoutSeconds": 60,
+  "ShowGui": true,
+  "PreventSleep": true,
+  "AllowAutoUpdate": true,
+  "UpdateFileName": "Client-SyncName.ps1",
+  "UpdateMode": "Match",
+  "RequireUpdateHash": true,
+  "EnableLogging": true,
+  "LogFile": "C:\\ProgramData\\SnipeItSync\\ClientSync.log"
+}
