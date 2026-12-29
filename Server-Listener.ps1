@@ -29,7 +29,7 @@ param(
 $DefaultUsbFileName = "snipeit-client-config.json"
 $ImageConfigDefault = "C:\Scripts\image-files\client-config.json"
 $ClientScriptName   = "Client-SyncName.ps1"
-$ServerVersion      = "1.0.0"
+$ServerVersion      = "1.1.2"
 $ServerScriptName   = "Server-Listener.ps1"
 $DefaultGitHubRepo  = "tesladog/snipe-it-image-deployment"
 $script:RelaunchRequested = $false
@@ -183,14 +183,26 @@ function Get-ServerCfg {
     if ($null -eq $sc) { return $null }
     $root = ([string](Get-Cur $sc 'ShareRoot' '')).TrimEnd('\')
     if ([string]::IsNullOrWhiteSpace($root)) { return $null }
-    if ([string]::IsNullOrWhiteSpace([string](Get-Cur $sc 'SnipeItUrl' ''))) { return $null }
+
+    # NameSource decides where device names come from: SnipeIt | Csv | Pattern | None
+    $source = 'SnipeIt'
+    switch (([string](Get-Cur $sc 'NameSource' 'SnipeIt')).ToLower()) {
+        'csv'     { $source = 'Csv' }
+        'pattern' { $source = 'Pattern' }
+        'none'    { $source = 'None' }
+    }
+    if ($source -eq 'SnipeIt' -and [string]::IsNullOrWhiteSpace([string](Get-Cur $sc 'SnipeItUrl' ''))) { return $null }
+
     $scripts = [string](Get-Cur $sc 'ScriptsFolder' '')
     if ([string]::IsNullOrWhiteSpace($scripts)) { $scripts = "$root\scripts" }
     return [pscustomobject]@{
         ShareRoot     = $root
         ScriptsFolder = $scripts.TrimEnd('\')
+        NameSource    = $source
         SnipeItUrl    = ([string](Get-Cur $sc 'SnipeItUrl' '')).TrimEnd('/')
         ApiKey        = [string](Get-Cur $sc 'ApiKey' '')
+        NameCsv       = [string](Get-Cur $sc 'NameCsv' 'names.csv')
+        NamePattern   = [string](Get-Cur $sc 'NamePattern' 'PC-{serial}')
         GitHubRepo    = [string](Get-Cur $sc 'GitHubRepo' $DefaultGitHubRepo)
         CheckUpdates  = [bool](Get-Cur $sc 'CheckUpdatesOnStart' $true)
         Client        = "$root\client"
@@ -200,6 +212,21 @@ function Get-ServerCfg {
         Devices       = "$root\client\configs\devices"
         Master        = "$root\client\configs\master.json"
     }
+}
+
+# $true when the config can be used (Snipe-IT needs a token, the other name sources do not)
+function Test-ServerCfgUsable {
+    param($Cfg)
+    if ($null -eq $Cfg) { return $false }
+    if ($Cfg.NameSource -eq 'SnipeIt' -and [string]::IsNullOrWhiteSpace($Cfg.ApiKey)) { return $false }
+    return $true
+}
+
+# Sets a property on a script item even if it does not exist yet
+function Set-ItemField {
+    param($Item, [string]$Name, $Value)
+    if ($null -ne $Item.PSObject.Properties[$Name]) { $Item.$Name = $Value }
+    else { $Item | Add-Member -NotePropertyName $Name -NotePropertyValue $Value }
 }
 
 function Initialize-ShareFolders {
@@ -421,11 +448,24 @@ function Invoke-GitHubApi {
     return Invoke-RestMethod -Uri "https://api.github.com/repos/$(Get-GitHubRepo)/$Path" -Headers $headers -TimeoutSec 20 -ErrorAction Stop
 }
 
+# Windows PowerShell 5.1 can hand a JSON list back as ONE array object instead of separate items.
+# This always returns the individual items (and flattens one level of nesting).
+function Expand-Items {
+    param($Data)
+    $out = @()
+    foreach ($d in @($Data)) {
+        if ($d -is [System.Array]) { foreach ($x in $d) { if ($x) { $out += $x } } }
+        elseif ($d) { $out += $d }
+    }
+    return $out
+}
+
 # Releases (newest first). Falls back to plain tags when the repo has no releases yet.
 function Get-GitHubReleases {
     $list = @()
     try {
-        foreach ($r in @(Invoke-GitHubApi "releases?per_page=30")) {
+        $relData = Invoke-GitHubApi "releases?per_page=30"
+        foreach ($r in @(Expand-Items $relData)) {
             if ($r -and -not $r.draft) {
                 $assets = @()
                 foreach ($a in @($r.assets)) {
@@ -441,7 +481,8 @@ function Get-GitHubReleases {
 
     if ($list.Count -eq 0) {
         try {
-            foreach ($t in @(Invoke-GitHubApi "tags?per_page=30")) {
+            $tagData = Invoke-GitHubApi "tags?per_page=30"
+            foreach ($t in @(Expand-Items $tagData)) {
                 if ($t) { $list += [pscustomobject]@{ Tag = [string]$t.name; Name = ""; Date = $null; Pre = $false; Assets = @() } }
             }
         } catch { }
@@ -460,8 +501,33 @@ function Get-GitHubFile {
     param([string]$Ref, [string]$File, [string]$Dest)
     Set-Tls
     $url = "https://raw.githubusercontent.com/$(Get-GitHubRepo)/$Ref/$File"
-    Invoke-WebRequest -Uri $url -OutFile $Dest -UseBasicParsing -TimeoutSec 60 -Headers @{ 'User-Agent' = 'SnipeItDeploy' } -ErrorAction Stop
-    if ((Get-Item -LiteralPath $Dest).Length -lt 100) { throw "Downloaded $File looks empty." }
+    try {
+        Invoke-WebRequest -Uri $url -OutFile $Dest -UseBasicParsing -TimeoutSec 60 -Headers @{ 'User-Agent' = 'SnipeItDeploy' } -ErrorAction Stop
+    }
+    catch {
+        throw "Could not download $url : $($_.Exception.Message)"
+    }
+    if ((Get-Item -LiteralPath $Dest).Length -lt 100) { throw "Downloaded $File looks empty ($url)." }
+}
+
+# Gets a file for a release: the release ASSET with that exact name first (what you attach on the Releases page),
+# then the file in the repo at the release's tag.
+function Get-ReleaseFile {
+    param($Release, [string]$File, [string]$Dest)
+    Set-Tls
+    $asset = $null
+    foreach ($a in @($Release.Assets)) {
+        if ($a -and ([string]$a.Name) -ieq $File) { $asset = $a; break }
+    }
+    if ($null -ne $asset) {
+        try {
+            Invoke-WebRequest -Uri $asset.Url -OutFile $Dest -UseBasicParsing -TimeoutSec 90 -Headers @{ 'User-Agent' = 'SnipeItDeploy' } -ErrorAction Stop
+            if ((Get-Item -LiteralPath $Dest).Length -ge 100) { return }
+        }
+        catch { Write-Caution "The release asset $File could not be downloaded ($($_.Exception.Message)); trying the repo file instead." }
+    }
+    try { Get-GitHubFile $Release.Tag $File $Dest }
+    catch { throw "$File is not attached to release '$($Release.Tag)' and was not found in the repo at that tag. $($_.Exception.Message)" }
 }
 
 function Get-VersionFromScript {
@@ -477,7 +543,7 @@ function Get-VersionFromScript {
 function Get-Candidate {
     param($Release, [string]$FileName, [string]$VersionVar)
     $tmp = Join-Path $env:TEMP ("snipeit_{0}_{1}" -f ($Release.Tag -replace '[^\w\.-]', '_'), $FileName)
-    Get-GitHubFile $Release.Tag $FileName $tmp
+    Get-ReleaseFile $Release $FileName $tmp
     return [pscustomobject]@{
         Release      = $Release
         Tag          = $Release.Tag
@@ -647,7 +713,7 @@ function Publish-ClientFromGitHub {
     if (AskYesNo "Also copy Install-Client.ps1 from this release to the project root?" $true) {
         try {
             $tmp = Join-Path $env:TEMP "snipeit_install_client.ps1"
-            Get-GitHubFile $rel.Tag "Install-Client.ps1" $tmp
+            Get-ReleaseFile $rel "Install-Client.ps1" $tmp
             if (@(Test-ScriptSyntax $tmp).Count -gt 0) { throw "Install-Client.ps1 has syntax errors." }
             $idest = Join-Path $sc.ShareRoot "Install-Client.ps1"
             if (Test-Path -LiteralPath $idest) { Copy-Item -LiteralPath $idest -Destination "$idest.bak" -Force }
@@ -677,20 +743,50 @@ function New-ServerConfig {
     $cur = Read-JsonFile $ConfigPath
 
     $shareRoot = Ask "Project root on the share (UNC or local path, e.g. \\server\share\folder)" ([string](Get-Cur $cur 'ShareRoot' ''))
-    $scripts   = Ask "Scripts folder (drop scripts here)" ([string](Get-Cur $cur 'ScriptsFolder' "$($shareRoot.TrimEnd('\'))\scripts"))
-    $url       = Ask "Snipe-IT API URL (e.g. http://snipeit.example.local/api/v1)" ([string](Get-Cur $cur 'SnipeItUrl' ''))
-    if ([string]::IsNullOrWhiteSpace($shareRoot) -or [string]::IsNullOrWhiteSpace($url)) {
-        Write-Bad "The project root and the Snipe-IT API URL are both required. Nothing was saved."
-        return
-    }
+    if ([string]::IsNullOrWhiteSpace($shareRoot)) { Write-Bad "The project root is required. Nothing was saved."; return }
+    $scripts = Ask "Scripts folder (drop scripts here)" ([string](Get-Cur $cur 'ScriptsFolder' "$($shareRoot.TrimEnd('\'))\scripts"))
 
-    $oldKey = [string](Get-Cur $cur 'ApiKey' '')
-    $label  = "Snipe-IT API token"
-    if ($oldKey) { $label = "Snipe-IT API token (Enter keeps the current one)" }
-    Write-Host "$label : " -ForegroundColor Yellow -NoNewline
-    $key = Read-Host
-    if ([string]::IsNullOrWhiteSpace($key)) { $key = $oldKey }
-    $key = $key.Trim()
+    Write-Host ""
+    Write-Host "Where do device names come from?"
+    Write-Host "  1) " -ForegroundColor Yellow -NoNewline; Write-Host "Snipe-IT - look each device up by serial number in Snipe-IT"
+    Write-Host "  2) " -ForegroundColor Yellow -NoNewline; Write-Host "CSV file - a list with a header row:  serial,name"
+    Write-Host "  3) " -ForegroundColor Yellow -NoNewline; Write-Host "Pattern  - build the name, for example PC-{serial}"
+    Write-Host "  4) " -ForegroundColor Yellow -NoNewline; Write-Host "None     - never rename; only run scripts and send reports"
+    $curSrc = [string](Get-Cur $cur 'NameSource' 'SnipeIt')
+    $defNum = "1"
+    if ($curSrc -ieq 'Csv') { $defNum = "2" }
+    if ($curSrc -ieq 'Pattern') { $defNum = "3" }
+    if ($curSrc -ieq 'None') { $defNum = "4" }
+    $pick = Ask "Choose" $defNum
+    $source = "SnipeIt"
+    if ($pick -eq "2") { $source = "Csv" }
+    elseif ($pick -eq "3") { $source = "Pattern" }
+    elseif ($pick -eq "4") { $source = "None" }
+
+    $url     = [string](Get-Cur $cur 'SnipeItUrl' '')
+    $key     = [string](Get-Cur $cur 'ApiKey' '')
+    $csv     = [string](Get-Cur $cur 'NameCsv' 'names.csv')
+    $pattern = [string](Get-Cur $cur 'NamePattern' 'PC-{serial}')
+
+    if ($source -eq "SnipeIt") {
+        $url = Ask "Snipe-IT API URL (e.g. http://snipeit.example.local/api/v1)" $url
+        if ([string]::IsNullOrWhiteSpace($url)) { Write-Bad "The Snipe-IT API URL is required for this name source. Nothing was saved."; return }
+        $label = "Snipe-IT API token"
+        if ($key) { $label = "Snipe-IT API token (Enter keeps the current one)" }
+        Write-Host "$label : " -ForegroundColor Yellow -NoNewline
+        $newKey = Read-Host
+        if (-not [string]::IsNullOrWhiteSpace($newKey)) { $key = $newKey.Trim() }
+    }
+    elseif ($source -eq "Csv") {
+        $csv = Ask "CSV file (relative to the project root, or a full path)" $csv
+        Write-Dim "Format: first line 'serial,name', then one device per line."
+    }
+    elseif ($source -eq "Pattern") {
+        $pattern = Ask "Name pattern (tokens {serial} {model} {manufacturer}; letters, digits and hyphens, max 15 characters)" $pattern
+    }
+    else {
+        Write-Dim "Devices keep their current names; the configured scripts still run."
+    }
 
     $ghRepo  = Ask "GitHub repo for updates (owner/name)" ([string](Get-Cur $cur 'GitHubRepo' $DefaultGitHubRepo))
     $ghCheck = AskYesNo "Check GitHub for a newer server script when the listener starts?" ([bool](Get-Cur $cur 'CheckUpdatesOnStart' $true))
@@ -699,23 +795,28 @@ function New-ServerConfig {
     $logFile = Ask "Log file path" ([string](Get-Cur $cur 'LogFile' "C:\Logs\SnipeIt-ServerSync.log"))
 
     $cfg = [ordered]@{
-        ShareRoot     = $shareRoot
-        ScriptsFolder = $scripts
-        SnipeItUrl    = $url
-        ApiKey        = $key
-        PollSeconds   = $poll
-        ApiTimeoutSec = 15
-        GitHubRepo    = $ghRepo
+        ShareRoot           = $shareRoot
+        ScriptsFolder       = $scripts
+        NameSource          = $source
+        SnipeItUrl          = $url
+        ApiKey              = $key
+        NameCsv             = $csv
+        NamePattern         = $pattern
+        PollSeconds         = $poll
+        ApiTimeoutSec       = 15
+        GitHubRepo          = $ghRepo
         CheckUpdatesOnStart = $ghCheck
-        EnableLogging = $logOn
-        LogFile       = $logFile
+        EnableLogging       = $logOn
+        LogFile             = $logFile
     }
     Write-JsonFile $ConfigPath $cfg
     Write-Good "Saved server config: $ConfigPath"
 
     $sc = Get-ServerCfg
-    Initialize-ShareFolders $sc
-    if (Initialize-MasterConfig $sc) { Write-Good "Created default master config: $($sc.Master)" }
+    if ($null -ne $sc) {
+        Initialize-ShareFolders $sc
+        if (Initialize-MasterConfig $sc) { Write-Good "Created default master config: $($sc.Master)" }
+    }
 }
 
 # ======================================================================
@@ -768,7 +869,7 @@ function New-MasterConfig {
     $set['MaxResumeRuns'] = AskNumber "Give up resuming after this many attempts" ([int]$set.MaxResumeRuns)
 
     Write-Host ""
-    Write-Host "Auto logon after the restart (local admin account; lets the post-restart scripts start by themselves)" -ForegroundColor Cyan
+    Write-Host "Auto logon after the restart (local admin account; used after the rename restart and for post-restart scripts)" -ForegroundColor Cyan
     Write-Caution "The password is stored in PLAIN TEXT in master.json on the share. Use a dedicated local admin account."
     Write-Dim "Only used when 'Admins' resume mode is chosen. Type - to turn auto logon off."
     $u = Ask "Local admin username (blank/- = off)" ([string]$set.AutoLogonUser)
@@ -950,21 +1051,28 @@ function Add-ScriptFromFolder {
     $scope = (Ask "Apply to (A)ll devices or (O)ne device" "A").ToUpper()
 
     if ($scope.StartsWith("O")) {
-        $q = Ask "Device asset ID or name (as in Snipe-IT)" ""
-        if ([string]::IsNullOrWhiteSpace($q)) { Write-Dim "Cancelled."; return }
-        Write-Dim "Looking up '$q' in Snipe-IT..."
-        $hits = @(Find-SnipeAsset $sc $q)
-        if ($hits.Count -eq 0) { Write-Bad "No device found for '$q'."; return }
+        if ($sc.NameSource -eq 'SnipeIt') {
+            $q = Ask "Device asset ID or name (as in Snipe-IT)" ""
+            if ([string]::IsNullOrWhiteSpace($q)) { Write-Dim "Cancelled."; return }
+            Write-Dim "Looking up '$q' in Snipe-IT..."
+            $hits = @(Find-SnipeAsset $sc $q)
+            if ($hits.Count -eq 0) { Write-Bad "No device found for '$q'."; return }
 
-        if ($hits.Count -gt 1) {
-            $asset = Select-FromList "Which device?" $hits { param($a) ("{0}   (id {1}, tag {2}, serial {3})" -f $a.name, $a.id, $a.asset_tag, $a.serial) }
-            if ($null -eq $asset) { Write-Dim "Cancelled."; return }
+            if ($hits.Count -gt 1) {
+                $asset = Select-FromList "Which device?" $hits { param($a) ("{0}   (id {1}, tag {2}, serial {3})" -f $a.name, $a.id, $a.asset_tag, $a.serial) }
+                if ($null -eq $asset) { Write-Dim "Cancelled."; return }
+            }
+            else { $asset = $hits[0] }
         }
-        else { $asset = $hits[0] }
+        else {
+            $dn = Ask "Device name exactly as the server gives it (name source: $($sc.NameSource))" ""
+            if ([string]::IsNullOrWhiteSpace($dn)) { Write-Dim "Cancelled."; return }
+            $asset = [pscustomobject]@{ name = $dn; id = 0; asset_tag = ""; serial = "" }
+        }
 
         $devName = [string]$asset.name
-        if ([string]::IsNullOrWhiteSpace($devName)) { Write-Bad "That asset has no name in Snipe-IT, so no config can be keyed to it."; return }
-        Write-Good ("Found: {0}   (id {1}, tag {2}, serial {3})" -f $devName, $asset.id, $asset.asset_tag, $asset.serial)
+        if ([string]::IsNullOrWhiteSpace($devName)) { Write-Bad "That device has no name, so no config can be keyed to it."; return }
+        Write-Good ("Device: {0}   (id {1}, tag {2}, serial {3})" -f $devName, $asset.id, $asset.asset_tag, $asset.serial)
         if (-not (AskYesNo "Apply the script to this device only?" $true)) { Write-Dim "Cancelled."; return }
 
         $safe = $devName -replace '[\\/:*?"<>|]', '_'
@@ -992,6 +1100,171 @@ function Add-ScriptFromFolder {
         Add-ItemToConfig $obj $item $phase
         Write-JsonFile $sc.Master $obj
         Write-Good "Added to the master config (all devices): $($sc.Master)"
+    }
+}
+
+# ======================================================================
+# Setup: manage assigned scripts (edit, enable/disable, move, remove)
+# ======================================================================
+function Get-AssignedScripts {
+    param($Sc)
+    $list  = New-Object System.Collections.ArrayList
+    $files = @()
+    if (Test-Path -LiteralPath $Sc.Master) { $files += [pscustomobject]@{ Scope = 'ALL devices'; File = $Sc.Master } }
+    if (Test-Path -LiteralPath $Sc.Devices) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $Sc.Devices -Filter "*.json" -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+            $files += [pscustomobject]@{ Scope = "DEVICE $([IO.Path]::GetFileNameWithoutExtension($f.Name))"; File = $f.FullName }
+        }
+    }
+    $phases = @(
+        @{ Key = 'PreRename';  Label = 'before rename' },
+        @{ Key = 'PostRename'; Label = 'after rename' },
+        @{ Key = 'PostReboot'; Label = 'after restart' }
+    )
+    foreach ($src in $files) {
+        $obj = Read-ConfigFile $src.File
+        foreach ($ph in $phases) {
+            $arr = @($obj[$ph.Key])
+            for ($i = 0; $i -lt $arr.Count; $i++) {
+                [void]$list.Add([pscustomobject]@{ Scope = $src.Scope; File = $src.File; Key = $ph.Key; Label = $ph.Label; Index = $i; Item = $arr[$i] })
+            }
+        }
+    }
+    return $list.ToArray()
+}
+
+function Invoke-ScriptAction {
+    param($Sc, $Sel)
+    Write-Host ""
+    Write-Host "Selected: $($Sel.Item.Name)   [$($Sel.Scope), runs $($Sel.Label)]" -ForegroundColor Cyan
+    Write-Host "  E) Edit name / arguments / timeout / keep-going"
+    Write-Host "  P) Change when it runs (before rename / after rename / after restart)"
+    Write-Host "  T) Enable or disable it"
+    Write-Host "  U) Move up (runs earlier)      D) Move down (runs later)"
+    Write-Host "  X) Remove it from this config"
+    Write-Host "  B) Back"
+    $a = (Ask "Action" "B").ToUpper()
+    if ([string]::IsNullOrWhiteSpace($a) -or $a -eq "B") { return }
+
+    $obj  = Read-ConfigFile $Sel.File
+    $list = New-Object System.Collections.ArrayList
+    foreach ($e in @($obj[$Sel.Key])) { if ($e) { [void]$list.Add($e) } }
+    if ($Sel.Index -ge $list.Count) { Write-Bad "That config changed since the list was drawn. Back to the list."; return }
+    $item    = $list[$Sel.Index]
+    $changed = $false
+    $removed = $false
+    $removedPath = ""
+
+    if ($a -eq "E") {
+        Set-ItemField $item 'Name' (Ask "Name shown on the device screen" ([string]$item.Name))
+        $v = Ask "Arguments (- = clear)" ([string]$item.Arguments)
+        if ($v -eq '-') { $v = '' }
+        Set-ItemField $item 'Arguments' $v
+        $t = 900
+        if ($item.TimeoutSeconds) { $t = [int]$item.TimeoutSeconds }
+        Set-ItemField $item 'TimeoutSeconds' (AskNumber "Timeout (seconds)" $t)
+        Set-ItemField $item 'ContinueOnError' (AskYesNo "Keep going if this script fails?" ($item.ContinueOnError -ne $false))
+        if ($Sel.Key -eq 'PostReboot') {
+            Set-ItemField $item 'RestartAfter' (AskYesNo "Restart the device after this script, then continue afterwards?" ($item.RestartAfter -eq $true))
+        }
+        $changed = $true
+    }
+    elseif ($a -eq "P") {
+        Write-Host "  B = before the rename   A = after the rename   R = after the next restart" -ForegroundColor DarkGray
+        $np = (Ask "New phase (B / A / R)" "A").ToUpper()
+        $newKey = 'PostRename'
+        if ($np.StartsWith('B')) { $newKey = 'PreRename' }
+        elseif ($np.StartsWith('R')) { $newKey = 'PostReboot' }
+        if ($newKey -eq $Sel.Key) { Write-Dim "It already runs then."; return }
+        $list.RemoveAt($Sel.Index)
+        $target = New-Object System.Collections.ArrayList
+        foreach ($e in @($obj[$newKey])) { if ($e) { [void]$target.Add($e) } }
+        if ($newKey -eq 'PostReboot') { Set-ItemField $item 'RestartAfter' ($item.RestartAfter -eq $true) }
+        [void]$target.Add($item)
+        $obj[$newKey] = @($target)
+        $changed = $true
+    }
+    elseif ($a -eq "T") {
+        $nowEnabled = ($item.Enabled -ne $false)
+        Set-ItemField $item 'Enabled' (-not $nowEnabled)
+        if ($nowEnabled) { Write-Caution "Disabled. It stays in the config but devices skip it." } else { Write-Good "Enabled." }
+        $changed = $true
+    }
+    elseif ($a -eq "U" -or $a -eq "D") {
+        $j = $Sel.Index - 1
+        if ($a -eq "D") { $j = $Sel.Index + 1 }
+        if ($j -lt 0 -or $j -ge $list.Count) { Write-Dim "It is already at the end of the list."; return }
+        $tmp = $list[$Sel.Index]
+        $list[$Sel.Index] = $list[$j]
+        $list[$j] = $tmp
+        $changed = $true
+    }
+    elseif ($a -eq "X") {
+        if (-not (AskYesNo "Remove '$($item.Name)' from $($Sel.Scope)?" $false)) { return }
+        $removedPath = [string]$item.Path
+        $list.RemoveAt($Sel.Index)
+        $changed = $true
+        $removed = $true
+    }
+    else {
+        Write-Caution "Pick E, P, T, U, D, X or B."
+        return
+    }
+
+    if (-not $changed) { return }
+    $obj[$Sel.Key] = @($list)
+    Write-JsonFile $Sel.File $obj
+    Write-Good "Saved $($Sel.File)"
+
+    if ($removed) {
+        # a device config with nothing left in it only adds noise: offer to delete it
+        if ($Sel.File -ne $Sc.Master) {
+            $fresh = Read-ConfigFile $Sel.File
+            $left  = @($fresh.PreRename).Count + @($fresh.PostRename).Count + @($fresh.PostReboot).Count
+            if ($left -eq 0 -and $fresh.Settings.Count -eq 0) {
+                if (AskYesNo "That device config is now empty. Delete it so the device uses just local + master again?" $true) {
+                    Remove-Item -LiteralPath $Sel.File -Force -ErrorAction SilentlyContinue
+                    Write-Good "Deleted the empty device config."
+                }
+            }
+        }
+        # the script file stays in the scripts folder unless nothing else uses it and you say so
+        try {
+            $full = Resolve-ScriptPath $removedPath $Sc.ShareRoot
+            $refs = Get-ScriptReferences $Sc
+            if ((Test-Path -LiteralPath $full) -and -not $refs.ContainsKey($full.ToLower())) {
+                Write-Dim "The script file is still in the scripts folder, so it shows up as 'unused' in menu option 4."
+                if (AskYesNo "Delete the script file $full too?" $false) {
+                    Remove-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
+                    Write-Good "Deleted the script file."
+                }
+            }
+        } catch { }
+    }
+}
+
+function Edit-AssignedScripts {
+    Write-Title "=== Manage assigned scripts ==="
+    $sc = Get-ServerCfg
+    if ($null -eq $sc) { Write-Bad "Create the server config first (menu option 1)."; return }
+    while ($true) {
+        $all = @(Get-AssignedScripts $sc)
+        if ($all.Count -eq 0) {
+            Write-Caution "No scripts are assigned yet. Use menu option 4 to assign one."
+            return
+        }
+        Write-Host ""
+        for ($i = 0; $i -lt $all.Count; $i++) {
+            $e = $all[$i]
+            $state = ""
+            $color = 'Gray'
+            if ($e.Item.Enabled -eq $false) { $state = "   [DISABLED]"; $color = 'DarkGray' }
+            Write-Host ("  [{0}] " -f ($i + 1)) -ForegroundColor Yellow -NoNewline
+            Write-Host ("{0,-24} {1,-14} {2}  ({3}){4}" -f $e.Scope, $e.Label, $e.Item.Name, $e.Item.Path, $state) -ForegroundColor $color
+        }
+        $n = AskNumber "Pick a script to change (0 = back)" 0
+        if ($n -lt 1 -or $n -gt $all.Count) { return }
+        Invoke-ScriptAction $sc $all[$n - 1]
     }
 }
 
@@ -1059,6 +1332,7 @@ function Show-Status {
 
     Write-Host "Project root : " -NoNewline; Write-Host $sc.ShareRoot -ForegroundColor White
     if (Test-Path -LiteralPath $sc.ShareRoot) { Write-Good "  share reachable" } else { Write-Bad "  share NOT reachable" }
+    Write-Host "Name source  : $($sc.NameSource)" -ForegroundColor White
 
     Write-Host "Config 1 (local bootstrap on each device / image):" -ForegroundColor Cyan
     $boot = Join-Path $sc.ShareRoot "client-config.json"
@@ -1106,37 +1380,39 @@ function Show-Status {
 function Start-SetupMenu {
     while ($true) {
         Write-Host ""
-        Write-Host "================ Snipe-IT sync setup ================" -ForegroundColor Cyan
+        Write-Host "================ Device deployment setup ================" -ForegroundColor Cyan
         $exitLabel = "Exit"
         if ($script:InListener) { $exitLabel = "Back to the listener" }
         $items = @(
-            "Server config (share, Snipe-IT token, scripts folder)",
-            "Master config - ALL devices (restart behavior, messages, defaults)",
+            "Server config (share, name source, Snipe-IT, scripts folder, GitHub)",
+            "Master config - ALL devices (restart, auto logon, reports, defaults)",
             "Generate a CLIENT bootstrap config (project root / image / USB)",
-            "Configure a script (finds unused scripts, applies to all or one device)",
-            "Publish a client update from a local file (clients auto-update from the share)",
+            "Assign a script (finds unused scripts, applies to all or one device)",
+            "Manage assigned scripts (edit / enable-disable / move / remove)",
+            "Publish a client update from a local file",
             "GitHub: update the SERVER script (latest release, or pick a version)",
             "GitHub: get a CLIENT version and publish it to the share",
             "Show status",
             $exitLabel
         )
         for ($i = 0; $i -lt $items.Count; $i++) {
-            Write-Host (" {0}) " -f ($i + 1)) -ForegroundColor Yellow -NoNewline
+            Write-Host (" {0}) " -f ($i + 1)).PadLeft(5) -ForegroundColor Yellow -NoNewline
             Write-Host $items[$i]
         }
         Write-Host "Choose : " -ForegroundColor Yellow -NoNewline
         $c = Read-Host
         switch ($c) {
-            "1" { New-ServerConfig }
-            "2" { New-MasterConfig }
-            "3" { New-ClientBootstrapConfig }
-            "4" { Add-ScriptFromFolder }
-            "5" { Publish-ClientUpdate }
-            "6" { if (Update-ServerScript) { return } }
-            "7" { Publish-ClientFromGitHub }
-            "8" { Show-Status }
-            "9" { return }
-            default { Write-Caution "Pick 1-9." }
+            "1"  { New-ServerConfig }
+            "2"  { New-MasterConfig }
+            "3"  { New-ClientBootstrapConfig }
+            "4"  { Add-ScriptFromFolder }
+            "5"  { Edit-AssignedScripts }
+            "6"  { Publish-ClientUpdate }
+            "7"  { if (Update-ServerScript) { return } }
+            "8"  { Publish-ClientFromGitHub }
+            "9"  { Show-Status }
+            "10" { return }
+            default { Write-Caution "Pick 1-10." }
         }
     }
 }
@@ -1198,12 +1474,65 @@ function Watch-Scripts {
     } catch { }
 }
 
+# Works out the name for a device according to NameSource (SnipeIt | Csv | Pattern | None)
+function Resolve-DeviceName {
+    param($Req)
+    $res = [ordered]@{ Name = "NOT_FOUND"; AssetTag = ""; AssetId = 0; Found = $false }
+    $serial = [string]$Req.SerialNumber
+
+    if ($SC.NameSource -eq 'SnipeIt') {
+        $url = "$($SC.SnipeItUrl)/hardware/byserial/$([uri]::EscapeDataString($serial))"
+        Write-SyncLog "Querying Snipe-IT API: $url" "API"
+        $r = Invoke-RestMethod -Uri $url -Method Get -Headers $headers -TimeoutSec $ApiTimeoutSec -ErrorAction Stop
+        $rows = @($r.rows)
+        if ($r.total -gt 0 -and $rows.Count -gt 0) {
+            if ($rows.Count -gt 1) { Write-SyncLog "Serial '$serial' matched $($rows.Count) assets; using the first." "WARN" }
+            $res.Name     = [string]$rows[0].name
+            $res.AssetTag = [string]$rows[0].asset_tag
+            $res.AssetId  = $rows[0].id
+            $res.Found    = -not [string]::IsNullOrWhiteSpace($res.Name)
+            Write-SyncLog "Matched asset ID $($res.AssetId) (tag '$($res.AssetTag)') -> name '$($res.Name)'" "OK"
+        }
+        else { Write-SyncLog "Snipe-IT returned 0 matches for serial '$serial'" "WARN" }
+    }
+    elseif ($SC.NameSource -eq 'Csv') {
+        $path = [string]$SC.NameCsv
+        if (-not [IO.Path]::IsPathRooted($path)) { $path = Join-Path $SC.ShareRoot $path }
+        if (-not (Test-Path -LiteralPath $path)) { throw "Name list not found: $path" }
+        $hit = Import-Csv -LiteralPath $path -ErrorAction Stop | Where-Object { "$($_.serial)".Trim() -ieq $serial } | Select-Object -First 1
+        if ($hit -and -not [string]::IsNullOrWhiteSpace("$($hit.name)")) {
+            $res.Name  = "$($hit.name)".Trim()
+            $res.Found = $true
+            Write-SyncLog "Name list: serial '$serial' -> name '$($res.Name)'" "OK"
+        }
+        else { Write-SyncLog "Serial '$serial' is not in the name list $path" "WARN" }
+    }
+    elseif ($SC.NameSource -eq 'Pattern') {
+        $name = [string]$SC.NamePattern
+        $name = $name.Replace('{serial}', $serial).Replace('{model}', [string]$Req.Model).Replace('{manufacturer}', [string]$Req.Manufacturer)
+        $name = ($name -replace '[^A-Za-z0-9-]', '')
+        if ($name.Length -gt 15) { $name = $name.Substring(0, 15) }
+        if ([string]::IsNullOrWhiteSpace($name)) { Write-SyncLog "The name pattern produced an empty name for serial '$serial'." "WARN" }
+        else {
+            $res.Name  = $name
+            $res.Found = $true
+            Write-SyncLog "Pattern '$($SC.NamePattern)' -> name '$name'" "OK"
+        }
+    }
+    else {
+        $res.Name  = [string]$Req.CurrentName
+        $res.Found = -not [string]::IsNullOrWhiteSpace($res.Name)
+        Write-SyncLog "Name source is None: no rename, device keeps '$($res.Name)' (scripts still run)." "INFO"
+    }
+    return $res
+}
+
 # (Re)loads server-config.json and runs the startup checks.
 # Returns $false (and keeps the previous settings) if the config is missing or has no token.
 function Import-ServerSettings {
     param([string]$Reason = "Starting")
     $cfg = Get-ServerCfg
-    if ($null -eq $cfg -or [string]::IsNullOrWhiteSpace($cfg.ApiKey)) { return $false }
+    if (-not (Test-ServerCfgUsable $cfg)) { return $false }
 
     $raw = Read-JsonFile $ConfigPath
     $script:SC            = $cfg
@@ -1218,10 +1547,10 @@ function Import-ServerSettings {
     }
 
     if ($Reason -eq "Starting") {
-        Write-SyncLog "Starting Snipe-IT Server Listener (config=$ConfigPath, token length=$($cfg.ApiKey.Length), PID=$PID)..." "INFO"
+        Write-SyncLog "Starting Server Listener v$ServerVersion (name source: $($cfg.NameSource), config=$ConfigPath, PID=$PID)..." "INFO"
     }
     else {
-        Write-SyncLog "Settings reloaded from $ConfigPath (token length=$($cfg.ApiKey.Length))." "OK"
+        Write-SyncLog "Settings reloaded from $ConfigPath (name source: $($cfg.NameSource))." "OK"
     }
 
     Initialize-ShareFolders $cfg
@@ -1238,12 +1567,17 @@ function Import-ServerSettings {
     $pruned = Remove-OldReports $cfg
     if ($pruned -gt 0) { Write-SyncLog "Removed $pruned report(s) older than the retention set in the master config." "INFO" }
 
-    try {
-        $me = Invoke-RestMethod -Uri "$($cfg.SnipeItUrl)/users/me" -Headers $script:headers -Method Get -TimeoutSec $script:ApiTimeoutSec -ErrorAction Stop
-        Write-SyncLog "Snipe-IT API token OK (user '$($me.username)')." "OK"
+    if ($cfg.NameSource -eq 'SnipeIt') {
+        try {
+            $me = Invoke-RestMethod -Uri "$($cfg.SnipeItUrl)/users/me" -Headers $script:headers -Method Get -TimeoutSec $script:ApiTimeoutSec -ErrorAction Stop
+            Write-SyncLog "Snipe-IT API token OK (user '$($me.username)')." "OK"
+        }
+        catch {
+            Write-SyncLog "Snipe-IT API check FAILED: $($_.Exception.Message). Token length in config: $($cfg.ApiKey.Length). Fix ApiKey in $ConfigPath (menu option 1)." "ERROR"
+        }
     }
-    catch {
-        Write-SyncLog "Snipe-IT API check FAILED: $($_.Exception.Message). Token length in config: $($cfg.ApiKey.Length). Fix ApiKey in $ConfigPath (menu option 1)." "ERROR"
+    else {
+        Write-SyncLog "Snipe-IT is not used (name source: $($cfg.NameSource))." "INFO"
     }
     return $true
 }
@@ -1318,7 +1652,7 @@ function Invoke-HotKey {
 
 # ---------- start ----------
 $first = Get-ServerCfg
-if ($null -eq $first -or [string]::IsNullOrWhiteSpace($first.ApiKey)) {
+if (-not (Test-ServerCfgUsable $first)) {
     Write-Caution "No usable server config at $ConfigPath - starting setup."
     Start-SetupMenu
 }
@@ -1379,22 +1713,12 @@ while (-not $script:StopRequested) {
                         } catch { }
                     }
 
-                    $SearchUrl = "$($SC.SnipeItUrl)/hardware/byserial/$([uri]::EscapeDataString($SerialNumber))"
-                    Write-SyncLog "Querying Snipe-IT API: $SearchUrl" "API"
-                    $Response = Invoke-RestMethod -Uri $SearchUrl -Method Get -Headers $headers -TimeoutSec $ApiTimeoutSec -ErrorAction Stop
-
-                    $rows = @($Response.rows)
-                    $SnipeItName = "NOT_FOUND"
-                    $AssetTag = ""
-                    $AssetId = 0
+                    $found = Resolve-DeviceName $RequestData
+                    $SnipeItName     = $found.Name
+                    $AssetTag        = [string]$found.AssetTag
+                    $AssetId         = $found.AssetId
                     $HasDeviceConfig = $false
-                    if ($Response.total -gt 0 -and $rows.Count -gt 0) {
-                        if ($rows.Count -gt 1) { Write-SyncLog "Serial '$SerialNumber' matched $($rows.Count) assets; using the first." "WARN" }
-                        $SnipeItName = [string]$rows[0].name
-                        $AssetTag    = [string]$rows[0].asset_tag
-                        $AssetId     = $rows[0].id
-                        Write-SyncLog "Matched asset ID $AssetId (tag '$AssetTag') -> Name: '$SnipeItName'" "OK"
-
+                    if ($found.Found) {
                         $safe = $SnipeItName -replace '[\\/:*?"<>|]', '_'
                         $masterOk = Test-Path -LiteralPath $SC.Master
                         try { $HasDeviceConfig = Test-Path -LiteralPath (Join-Path $SC.Devices "$safe.json") } catch { }
@@ -1403,9 +1727,7 @@ while (-not $script:StopRequested) {
                         if (-not $masterOk) { $lvl = "WARN" }
                         Write-SyncLog "Configs for '$SnipeItName': local (on device) + master [$masterOk] + device [$HasDeviceConfig] = $count of 3" $lvl
                     }
-                    else {
-                        Write-SyncLog "Snipe-IT returned 0 matches for serial '$SerialNumber'" "WARN"
-                    }
+                    else { $SnipeItName = "NOT_FOUND" }
 
                     Write-Reply $MachineId ([PSCustomObject]@{
                         NewName         = $SnipeItName
@@ -1417,7 +1739,7 @@ while (-not $script:StopRequested) {
                 }
                 catch {
                     Write-SyncLog "Error processing '$($file.Name)': $($_.Exception.Message)" "ERROR"
-                    if ($_.Exception.Message -match '401') {
+                    if ($SC.NameSource -eq 'SnipeIt' -and $_.Exception.Message -match '401') {
                         Write-SyncLog "Snipe-IT rejected the API token (401). Token length in config: $($SC.ApiKey.Length). Re-enter it in setup option 1, then restart the listener." "HINT"
                     }
                     if ($MachineId) {
