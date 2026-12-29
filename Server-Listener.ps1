@@ -29,7 +29,7 @@ param(
 $DefaultUsbFileName = "snipeit-client-config.json"
 $ImageConfigDefault = "C:\Scripts\image-files\client-config.json"
 $ClientScriptName   = "Client-SyncName.ps1"
-$ServerVersion      = "1.1.2"
+$ServerVersion      = "1.6.1"
 $ServerScriptName   = "Server-Listener.ps1"
 $DefaultGitHubRepo  = "tesladog/snipe-it-image-deployment"
 $script:RelaunchRequested = $false
